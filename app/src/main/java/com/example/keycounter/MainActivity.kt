@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.RectF
 import android.os.Bundle
+import android.util.Size
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AdapterView
@@ -24,6 +25,8 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -83,7 +86,7 @@ class MainActivity : AppCompatActivity() {
             object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { sensitivity = p }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
-                override fun onStopTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) { recount() }
             })
 
         val classes = listOf(
@@ -174,11 +177,12 @@ class MainActivity : AppCompatActivity() {
                     if (ref != null) keyRef = ref
                     applyMode()
                     if (ref == null) hintText.text = "No key found there. Try another key, or Freeze first"
+                    else recount()
                 }
             } else if (mode == 2) {
                 val r = Counter.regionAt(bmp, bx, by)
                 template = Bitmap.createBitmap(bmp, r.left, r.top, r.width(), r.height())
-                runOnUiThread { applyMode() }
+                runOnUiThread { applyMode(); recount() }
             }
         }
     }
@@ -197,6 +201,25 @@ class MainActivity : AppCompatActivity() {
             template = Bitmap.createBitmap(bmp, x0, y0, minOf(w, bmp.width - x0), minOf(h, bmp.height - y0))
         }
         applyMode()
+        recount()
+    }
+
+    /** The analyzer skips frames while frozen, so count the frozen picture again here. */
+    private fun recount() {
+        if (!frozen) return
+        val bmp = lastFrame ?: return
+        executor.execute {
+            val tpl = template
+            val result = when (mode) {
+                0 -> Counter.keys(bmp, sensitivity, keyRef)
+                2 -> if (tpl == null) null else Counter.match(bmp, tpl, sensitivity)
+                else -> null
+            } ?: return@execute
+            runOnUiThread {
+                countText.text = "Count: ${result.count}"
+                overlay.setImageBitmap(result.overlay)
+            }
+        }
     }
 
     private fun startCamera() {
@@ -205,6 +228,12 @@ class MainActivity : AppCompatActivity() {
             val provider = future.get()
             val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
             val analysis = ImageAnalysis.Builder()
+                .setResolutionSelector(
+                    ResolutionSelector.Builder().setResolutionStrategy(
+                        ResolutionStrategy(Size(1280, 960),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                    ).build()
+                )
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()

@@ -34,125 +34,141 @@ object Counter {
     }
 
     // ---------------------------------------------------------------- KEYS
-    private class Box(val x: Int, val y: Int, val w: Int, val h: Int) {
+    private const val KW = 960.0          // key detection works at this width
+
+    private class Box(val x: Int, val y: Int, val w: Int, val h: Int, val quality: Double = 0.0) {
         val area: Int get() = w * h
+        fun overlap(o: Box): Int =
+            max(0, min(x + w, o.x + o.w) - max(x, o.x)) * max(0, min(y + h, o.y + o.h) - max(y, o.y))
     }
 
-    private class KeyStage(
-        val small: Mat, val g0: Mat, val g: Mat, val bh: Mat, val edges: Mat, val p99: Double
-    ) {
-        fun release() = listOf(small, g0, g, bh, edges).forEach { it.release() }
-    }
+    /** A key shape and the number of threshold passes that agreed on it. */
+    private class Key(val box: Box, val votes: Int)
 
-    private val FRACS = doubleArrayOf(0.25, 0.35, 0.45, 0.55, 0.65, 0.8)
+    /**
+     * Binarizes the picture many different ways, keeps the key-shaped contours from each,
+     * and groups the ones that land in the same place. Glare or low contrast breaks any
+     * single threshold, but most keys survive at least one.
+     */
+    private fun findShapes(src: Bitmap): Pair<Size, List<Key>> {
+        val rgba = Mat()
+        Utils.bitmapToMat(src, rgba)
+        val scale = KW / rgba.cols()
+        val small = Mat()
+        Imgproc.resize(rgba, small, Size(), scale, scale, Imgproc.INTER_LINEAR)
+        val gray = Mat()
+        Imgproc.cvtColor(small, gray, Imgproc.COLOR_RGBA2GRAY)
+        Imgproc.GaussianBlur(gray, gray, Size(), 1.0)
+        val cl = Mat()
+        Imgproc.createCLAHE(2.0, Size(8.0, 8.0)).apply(gray, cl)
 
-    private fun percentile(m: Mat, pct: Double): Double {
-        val n = m.total().toInt()
-        val bytes = ByteArray(n)
-        m.get(0, 0, bytes)
-        val hist = IntArray(256)
-        for (v in bytes) hist[v.toInt() and 0xFF]++
-        var acc = 0
-        val target = n * pct / 100.0
-        for (i in 0..255) { acc += hist[i]; if (acc >= target) return i.toDouble() }
-        return 255.0
-    }
+        val frameArea = gray.rows().toDouble() * gray.cols()
+        val found = ArrayList<Box>()
+        val bin = Mat()
+        val k3 = Mat.ones(3, 3, CvType.CV_8U)
+        val k5 = Mat.ones(5, 5, CvType.CV_8U)
 
-    private fun keyStage(src: Bitmap, canny: Double): KeyStage {
-        val (small, gray, _) = prep(src)
-        val g0 = Mat()
-        Imgproc.GaussianBlur(gray, g0, Size(), 1.0)
-        val g = Mat()
-        Imgproc.createCLAHE(3.0, Size(8.0, 8.0)).apply(g0, g)
-        val bh = Mat()
-        Imgproc.morphologyEx(
-            g, bh, Imgproc.MORPH_BLACKHAT,
-            Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(9.0, 9.0))
-        )
-        val e = Mat()
-        Imgproc.Canny(g0, e, canny, canny * 2.5)
-        Imgproc.dilate(e, e, Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0)))
-        gray.release()
-        return KeyStage(small, g0, g, bh, e, percentile(bh, 99.0))
-    }
-
-    /** Key-shaped regions: gaps (dark thin lines + edges) are removed, what remains are key faces. */
-    private fun keyCandidates(st: KeyStage, frac: Double, lineLen: Int): List<Box> {
-        val gap = Mat()
-        Imgproc.threshold(st.bh, gap, max(4.0, st.p99 * frac), 255.0, Imgproc.THRESH_BINARY)
-        Core.bitwise_or(gap, st.edges, gap)
-        // Keep only long straight gap lines (drops key legends/letters).
-        val oh = Mat(); val ov = Mat()
-        Imgproc.morphologyEx(gap, oh, Imgproc.MORPH_OPEN, Mat.ones(1, lineLen, CvType.CV_8U))
-        Imgproc.morphologyEx(gap, ov, Imgproc.MORPH_OPEN, Mat.ones(lineLen, 1, CvType.CV_8U))
-        Core.bitwise_or(oh, ov, gap)
-        Core.bitwise_not(gap, gap)
-        Imgproc.erode(gap, gap, Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(3.0, 3.0)))
-
-        val contours = ArrayList<MatOfPoint>()
-        val hier = Mat()
-        Imgproc.findContours(gap, contours, hier, Imgproc.RETR_CCOMP, Imgproc.CHAIN_APPROX_SIMPLE)
-        val fa = st.g.rows().toDouble() * st.g.cols()
-        val out = ArrayList<Box>()
-        for ((i, c) in contours.withIndex()) {
-            if (hier.get(0, i)[3] != -1.0) continue      // outer boundaries only (not holes)
-            val a = Imgproc.contourArea(c)
-            if (a < fa * 0.0004 || a > fa * 0.05) continue
-            val r = Imgproc.boundingRect(c)
-            val asp = r.width.toDouble() / r.height
-            if (asp < 0.4 || asp > 8.0) continue
-            if (a / (r.width.toDouble() * r.height) < 0.6) continue
-            out.add(Box(r.x, r.y, r.width, r.height))
+        fun collect() {
+            val contours = ArrayList<MatOfPoint>()
+            val hier = Mat()
+            Imgproc.findContours(bin, contours, hier, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
+            for (c in contours) {
+                val a = Imgproc.contourArea(c)
+                if (a < frameArea * 0.0012 || a > frameArea * 0.04) continue
+                val r = Imgproc.boundingRect(c)
+                val asp = r.width.toDouble() / r.height
+                if (asp < 0.4 || asp > 4.0) continue
+                val idx = MatOfInt()
+                Imgproc.convexHull(c, idx)
+                val pts = c.toArray()
+                val hull = MatOfPoint(*idx.toArray().map { pts[it] }.toTypedArray())
+                val solidity = a / max(1.0, Imgproc.contourArea(hull))
+                val fill = a / (r.width.toDouble() * r.height)
+                idx.release(); hull.release()
+                if (solidity < 0.85 || fill < 0.68) continue
+                found.add(Box(r.x, r.y, r.width, r.height, solidity * fill))
+            }
+            contours.forEach { it.release() }
+            hier.release()
         }
-        listOf(gap, oh, ov, hier).forEach { it.release() }
-        contours.forEach { it.release() }
-        return out
-    }
 
-    private fun selectKeys(c: List<Box>, ref: IntArray?): List<Box> {
-        if (c.isEmpty()) return c
-        val mw = ref?.get(0) ?: c.map { it.w }.sorted()[c.size / 2]
-        val mh = ref?.get(1) ?: c.map { it.h }.sorted()[c.size / 2]
-        return c.filter { abs(it.h - mh) <= 0.3 * mh && it.w >= 0.7 * mw && it.w <= 10 * mw }
+        for (block in intArrayOf(21, 35, 51, 81)) {
+            for (c in doubleArrayOf(-12.0, -6.0, -2.0, 3.0, 8.0)) {
+                Imgproc.adaptiveThreshold(cl, bin, 255.0, Imgproc.ADAPTIVE_THRESH_GAUSSIAN_C,
+                    Imgproc.THRESH_BINARY, block, c)
+                Imgproc.morphologyEx(bin, bin, Imgproc.MORPH_OPEN, k3)
+                collect()
+            }
+        }
+        for (lo in doubleArrayOf(10.0, 20.0, 35.0, 60.0)) {
+            Imgproc.Canny(gray, bin, lo, lo * 2.5)
+            Imgproc.dilate(bin, bin, k3)
+            Imgproc.morphologyEx(bin, bin, Imgproc.MORPH_CLOSE, k5)
+            Core.bitwise_not(bin, bin)
+            collect()
+        }
+
+        val groups = ArrayList<ArrayList<Box>>()
+        for (b in found.sortedByDescending { it.quality }) {
+            val g = groups.firstOrNull {
+                val i = b.overlap(it[0]).toDouble()
+                i / (b.area + it[0].area - i) > 0.5
+            }
+            if (g != null) g.add(b) else groups.add(arrayListOf(b))
+        }
+        val keys = groups.map { g ->
+            fun med(f: (Box) -> Int) = g.map(f).sorted()[g.size / 2]
+            Key(Box(med { it.x }, med { it.y }, med { it.w }, med { it.h }), g.size)
+        }
+        val size = small.size()
+        listOf(rgba, small, gray, cl, bin, k3, k5).forEach { it.release() }
+        return size to keys
     }
 
     /** ref = key size (w, h) in 640-px-wide image units, from a tap/drag; null = guess from the picture. */
     fun keys(src: Bitmap, sensitivity: Int, ref: IntArray?): CountResult {
-        val canny = (25.0 - sensitivity * 0.2).coerceAtLeast(5.0)
-        val st = keyStage(src, canny)
-        val lineLen = ref?.let { max(7, (0.45 * min(it[0], it[1])).toInt()) } ?: 15
-        var best: List<Box> = emptyList()
-        for (f in FRACS) {
-            val k = selectKeys(keyCandidates(st, f, lineLen), ref)
-            if (k.size > best.size) best = k
+        val (size, all) = findShapes(src)
+        val minVotes = if (ref != null) (if (sensitivity < 25) 2 else 1)
+            else if (sensitivity > 66) 2 else if (sensitivity < 33) 4 else 3
+        var shapes = all.filter { it.votes >= minVotes }
+
+        if (shapes.isNotEmpty()) {
+            val k = KW / W
+            val mw = ref?.let { it[0] * k } ?: shapes.map { it.box.w }.sorted()[shapes.size / 2].toDouble()
+            val mh = ref?.let { it[1] * k } ?: shapes.map { it.box.h }.sorted()[shapes.size / 2].toDouble()
+            shapes = shapes.filter {
+                val w = it.box.w / mw
+                val h = it.box.h / mh
+                (h in 0.65..1.3 && w >= 0.65 && w <= 7.0) ||      // normal and wide keys
+                    (w in 0.65..1.3 && h > 1.3 && h <= 2.4)       // tall keys (numpad + and Enter)
+            }
         }
-        val ov = Mat.zeros(st.small.size(), CvType.CV_8UC4)
+
+        val best = ArrayList<Box>()
+        for (s in shapes.sortedByDescending { it.votes }) {
+            if (best.all { s.box.overlap(it) < 0.4 * min(s.box.area, it.area) }) best.add(s.box)
+        }
+
+        val ov = Mat.zeros(size, CvType.CV_8UC4)
         for (b in best) {
             Imgproc.rectangle(ov, Point(b.x.toDouble(), b.y.toDouble()),
-                Point((b.x + b.w).toDouble(), (b.y + b.h).toDouble()), GREEN, 2)
+                Point((b.x + b.w).toDouble(), (b.y + b.h).toDouble()), GREEN, 3)
         }
         val out = CountResult(best.size, toBitmap(ov))
-        ov.release(); st.release()
+        ov.release()
         return out
     }
 
     /** Finds the key under a tap (x, y in source-bitmap pixels) and returns its size in 640-wide units. */
     fun keyAt(src: Bitmap, px: Int, py: Int): IntArray? {
-        val st = keyStage(src, 15.0)
-        val scale = W / src.width
+        val scale = KW / src.width
         val x = px * scale
         val y = py * scale
-        var bestBox: Box? = null
-        var bestCount = -1
-        for (f in FRACS) {
-            val c = keyCandidates(st, f, 15)
-            val n = selectKeys(c, null).size
-            val hit = c.filter { x >= it.x && x <= it.x + it.w && y >= it.y && y <= it.y + it.h }
-                .minByOrNull { it.area }
-            if (hit != null && n > bestCount) { bestCount = n; bestBox = hit }
-        }
-        st.release()
-        return bestBox?.let { intArrayOf(it.w, it.h) }
+        val hit = findShapes(src).second
+            .filter { x >= it.box.x && x <= it.box.x + it.box.w && y >= it.box.y && y <= it.box.y + it.box.h }
+            .maxByOrNull { it.votes } ?: return null
+        val k = W / KW
+        return intArrayOf((hit.box.w * k).toInt(), (hit.box.h * k).toInt())
     }
 
     /** Region of the item under a tap (grows over similar colour, stops at edges). Source-bitmap pixels. */
