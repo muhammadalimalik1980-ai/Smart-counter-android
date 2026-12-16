@@ -9,9 +9,9 @@ Point your phone camera at something and it counts, drawing a green box on every
 4. Install it (allow "install unknown apps" when asked).
 
 ## Modes
-- **Keys**: tuned for keyboards. Counts individual keys.
+- **Keys**: tuned for keyboards. Point at the keyboard from above, then **tap one key** to calibrate its size (optional but more accurate). You can also drag a box around one key.
 - **Auto**: counts separate objects on a plain background (coins, pills, screws, fruit). Touching objects are split using shape.
-- **Match**: tap *Select example item*, drag a box around ONE item, and the app counts every copy of it. Works for anything that looks alike (screws, bottles, cups, tiles, keys).
+- **Match**: **tap one item** (or drag a box around it) and the app counts every copy of it. Works for anything that looks alike (screws, bottles, cups, tiles, keys).
 
 - **AI**: recognizes 80 everyday object types (people, cars, cups, bottles, laptops, phones, fruit, etc.) and counts them with labels. Pick a type from the dropdown to count only that, or leave it on *All*. It reports at most 25 objects per frame.
 

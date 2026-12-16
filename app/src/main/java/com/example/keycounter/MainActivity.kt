@@ -30,6 +30,7 @@ import androidx.core.content.ContextCompat
 import org.opencv.android.OpenCVLoader
 import java.util.concurrent.Executors
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
@@ -38,18 +39,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var frozenImage: ImageView
     private lateinit var selectView: SelectView
     private lateinit var countText: TextView
-    private lateinit var selectButton: Button
+    private lateinit var hintText: TextView
     private lateinit var freezeButton: Button
+    private lateinit var classSpinner: Spinner
 
     private val executor = Executors.newSingleThreadExecutor()
     @Volatile private var frozen = false
     @Volatile private var sensitivity = 50
     @Volatile private var mode = 0              // 0 keys, 1 auto, 2 match, 3 AI
     @Volatile private var template: Bitmap? = null
+    @Volatile private var keyRef: IntArray? = null   // key size (w, h) in 640-px units
     @Volatile private var targetClass: String? = null
     private var detector: Detector? = null
     private var detectorFailed = false
-    private lateinit var classSpinner: Spinner
     private var lastFrame: Bitmap? = null       // UI thread only
     private var lastRun = 0L
 
@@ -73,8 +75,9 @@ class MainActivity : AppCompatActivity() {
         frozenImage = findViewById(R.id.frozenImage)
         selectView = findViewById(R.id.selectView)
         countText = findViewById(R.id.countText)
-        selectButton = findViewById(R.id.selectButton)
+        hintText = findViewById(R.id.hintText)
         freezeButton = findViewById(R.id.freezeButton)
+        classSpinner = findViewById(R.id.classSpinner)
 
         findViewById<SeekBar>(R.id.sensitivity).setOnSeekBarChangeListener(
             object : SeekBar.OnSeekBarChangeListener {
@@ -83,7 +86,6 @@ class MainActivity : AppCompatActivity() {
                 override fun onStopTrackingTouch(s: SeekBar?) {}
             })
 
-        classSpinner = findViewById(R.id.classSpinner)
         val classes = listOf(
             "All", "person", "bicycle", "car", "motorcycle", "bus", "truck", "bird", "cat", "dog",
             "bottle", "cup", "bowl", "chair", "couch", "laptop", "keyboard", "mouse", "cell phone",
@@ -110,30 +112,31 @@ class MainActivity : AppCompatActivity() {
                 R.id.modeAi -> 3
                 else -> 0
             }
-            selectButton.visibility = if (mode == 2) View.VISIBLE else View.GONE
-            classSpinner.visibility = if (mode == 3) View.VISIBLE else View.GONE
             overlay.setImageBitmap(null)
-            countText.text = if (mode == 2 && template == null) "Select an item" else "Count: 0"
+            countText.text = "Count: 0"
             setFrozen(false)
+            applyMode()
         }
 
         freezeButton.setOnClickListener { setFrozen(!frozen) }
-
-        selectButton.setOnClickListener {
-            if (lastFrame == null) {
-                Toast.makeText(this, "Wait for the camera to start", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            setFrozen(true)
-            selectView.active = true
-            Toast.makeText(this, "Drag a box around ONE item", Toast.LENGTH_LONG).show()
-        }
-
-        selectView.onSelected = { r -> onItemSelected(r) }
+        selectView.onTap = { x, y -> onTap(x, y) }
+        selectView.onSelected = { r -> onDrag(r) }
+        applyMode()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
             == PackageManager.PERMISSION_GRANTED) startCamera()
         else permission.launch(Manifest.permission.CAMERA)
+    }
+
+    private fun applyMode() {
+        classSpinner.visibility = if (mode == 3) View.VISIBLE else View.GONE
+        selectView.active = (mode == 0 || mode == 2)
+        hintText.text = when (mode) {
+            0 -> if (keyRef == null) "Tap one key to calibrate" else "Key size set. Tap another key to change it"
+            1 -> "Works best on a plain background"
+            2 -> if (template == null) "Tap an item to count its copies" else "Counting copies. Tap another item to change"
+            else -> "Pick what to count below"
+        }
     }
 
     private fun setFrozen(value: Boolean) {
@@ -145,25 +148,55 @@ class MainActivity : AppCompatActivity() {
             frozenImage.visibility = View.VISIBLE
         } else {
             frozenImage.visibility = View.GONE
-            selectView.active = false
         }
     }
 
-    /** Converts the dragged box (view coords) into the frozen frame's pixels and keeps it as the template. */
-    private fun onItemSelected(r: RectF) {
-        val bmp = lastFrame ?: return
+    /** View coordinates -> pixel coordinates of the frame (the preview is centre-cropped). */
+    private fun toFramePx(vx: Float, vy: Float, bmp: Bitmap): Pair<Int, Int> {
         val vw = selectView.width.toFloat()
         val vh = selectView.height.toFloat()
-        val s = max(vw / bmp.width, vh / bmp.height)          // centerCrop scale
+        val s = max(vw / bmp.width, vh / bmp.height)
         val ox = (bmp.width * s - vw) / 2f
         val oy = (bmp.height * s - vh) / 2f
-        val x0 = ((r.left + ox) / s).toInt().coerceIn(0, bmp.width - 2)
-        val y0 = ((r.top + oy) / s).toInt().coerceIn(0, bmp.height - 2)
-        val x1 = ((r.right + ox) / s).toInt().coerceIn(x0 + 1, bmp.width)
-        val y1 = ((r.bottom + oy) / s).toInt().coerceIn(y0 + 1, bmp.height)
-        template = Bitmap.createBitmap(bmp, x0, y0, x1 - x0, y1 - y0)
-        setFrozen(false)
-        countText.text = "Count: 0"
+        val x = ((vx + ox) / s).toInt().coerceIn(0, bmp.width - 1)
+        val y = ((vy + oy) / s).toInt().coerceIn(0, bmp.height - 1)
+        return x to y
+    }
+
+    private fun onTap(vx: Float, vy: Float) {
+        val bmp = lastFrame ?: return
+        val (bx, by) = toFramePx(vx, vy, bmp)
+        hintText.text = "Analyzing…"
+        executor.execute {
+            if (mode == 0) {
+                val ref = Counter.keyAt(bmp, bx, by)
+                runOnUiThread {
+                    if (ref != null) keyRef = ref
+                    applyMode()
+                    if (ref == null) hintText.text = "No key found there. Try another key, or Freeze first"
+                }
+            } else if (mode == 2) {
+                val r = Counter.regionAt(bmp, bx, by)
+                template = Bitmap.createBitmap(bmp, r.left, r.top, r.width(), r.height())
+                runOnUiThread { applyMode() }
+            }
+        }
+    }
+
+    /** Dragging a box around one item also works (as an alternative to tapping). */
+    private fun onDrag(r: RectF) {
+        val bmp = lastFrame ?: return
+        val (x0, y0) = toFramePx(r.left, r.top, bmp)
+        val (x1, y1) = toFramePx(r.right, r.bottom, bmp)
+        val w = (x1 - x0).coerceAtLeast(2)
+        val h = (y1 - y0).coerceAtLeast(2)
+        if (mode == 0) {
+            val k = 640.0 / bmp.width
+            keyRef = intArrayOf((w * k).roundToInt().coerceAtLeast(4), (h * k).roundToInt().coerceAtLeast(4))
+        } else if (mode == 2) {
+            template = Bitmap.createBitmap(bmp, x0, y0, minOf(w, bmp.width - x0), minOf(h, bmp.height - y0))
+        }
+        applyMode()
     }
 
     private fun startCamera() {
@@ -195,9 +228,9 @@ class MainActivity : AppCompatActivity() {
             }
 
             val tpl = template
-            var msg = "Select an item"
+            var msg = "Tap an item first"
             val result = when (mode) {
-                0 -> Counter.keys(bmp, sensitivity)
+                0 -> Counter.keys(bmp, sensitivity, keyRef)
                 1 -> Counter.blobs(bmp, sensitivity)
                 2 -> if (tpl == null) null else Counter.match(bmp, tpl, sensitivity)
                 else -> {
@@ -222,6 +255,8 @@ class MainActivity : AppCompatActivity() {
                     overlay.setImageBitmap(result.overlay)
                 }
             }
+        } catch (e: Throwable) {
+            runOnUiThread { countText.text = "Error: ${e.javaClass.simpleName}" }
         } finally {
             image.close()
         }

@@ -17,6 +17,7 @@ class SelectView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = 
     var active = false
         set(v) { field = v; rect = null; invalidate() }
     var onSelected: ((RectF) -> Unit)? = null
+    var onTap: ((Float, Float) -> Unit)? = null
 
     private var sx = 0f
     private var sy = 0f
@@ -33,7 +34,7 @@ class SelectView @JvmOverloads constructor(ctx: Context, attrs: AttributeSet? = 
             MotionEvent.ACTION_MOVE -> rect = r
             MotionEvent.ACTION_UP -> {
                 rect = null
-                if (r.width() > 20 && r.height() > 20) onSelected?.invoke(r)
+                if (r.width() > 30 || r.height() > 30) onSelected?.invoke(r) else onTap?.invoke(e.x, e.y)
             }
         }
         invalidate()
